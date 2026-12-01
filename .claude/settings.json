@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "defaultMode": "default",
+    "allow": [
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(git fetch:*)",
+      "Bash(git -c credential.helper= fetch:*)",
+      "Bash(git rev-list:*)",
+      "Bash(git ls-tree:*)",
+      "Bash(git merge-tree:*)",
+      "Bash(git switch:*)",
+      "Bash(git checkout -b:*)",
+      "Bash(git worktree:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git rebase:*)",
+      "Bash(mvn:*)",
+      "Bash(npm ci:*)",
+      "Bash(npm run:*)",
+      "Bash(npx tsc:*)",
+      "Bash(flutter pub get)",
+      "Bash(flutter analyze:*)",
+      "Bash(flutter test:*)",
+      "Bash(dart format:*)",
+      "Bash(pnpm install)",
+      "Bash(pnpm test)",
+      "Bash(pnpm build)",
+      "Bash(pnpm lab:*)"
+    ],
+    "ask": [
+      "Bash(git push:*)",
+      "Bash(curl:*)",
+      "Bash(ssh:*)",
+      "Bash(docker:*)",
+      "Bash(docker compose:*)",
+      "Bash(./start.sh:*)",
+      "Bash(./stop.sh:*)",
+      "Bash(gh:*)",
+      "WebFetch",
+      "Edit(bitbucket-pipelines.yml)",
+      "Edit(**/db/migration/**)"
+    ],
+    "deny": [
+      "Bash(git push origin main:*)",
+      "Bash(git push origin HEAD:main:*)",
+      "Bash(git push origin release:*)",
+      "Bash(git push -f:*)",
+      "Bash(git push --delete:*)",
+      "Bash(git reset --hard origin/main:*)",
+      "Bash(bash scripts/deploy-demo.sh:*)",
+      "Bash(scripts/deploy-demo.sh:*)",
+      "Bash(bash scripts/ci/deploy-qa.sh:*)",
+      "Bash(scripts/ci/deploy-qa.sh:*)",
+      "Bash(./qa-deploy.sh:*)",
+      "Bash(bash qa-deploy.sh:*)",
+      "Bash(bao:*)",
+      "Bash(vault:*)",
+      "Bash(sudo:*)",
+      "Bash(tailscale:*)",
+      "Bash(launchctl:*)",
+      "Bash(security find-generic-password:*)",
+      "Bash(/workspace/bb.sh:*)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/secrets/**)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/*.jks)",
+      "Read(**/*.keystore)",
+      "Read(**/key.properties)",
+      "Read(**/approle/**)",
+      "Read(**/upload_token)",
+      "Read(~/.ssh/**)",
+      "Read(~/.vault-token)",
+      "Read(~/.bao-token)",
+      "Read(~/.netrc)",
+      "Read(~/.docker/config.json)",
+      "Read(~/artifacts/secrets/**)",
+      "Edit(**/.env*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-bash.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "_comment": "Sketch, 1 Dec 2026. Prefix rules: 'git push --force' would also match --force-with-lease, so force/-f without lease is blocked in hooks/guard-bash.sh instead. Bitbucket branch restrictions remain the hard guard."
+}

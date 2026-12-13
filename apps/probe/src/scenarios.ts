@@ -13,6 +13,11 @@ export interface ScenarioSettings {
 
 export interface ScenarioContext {
   target: ProbeTarget;
+  /**
+   * Target for call-before-boot. A CSMS may track boot state per charger id rather than per connection, so a
+   * charger id that has never booted gives a clean result. Defaults to `target`.
+   */
+  unbootedTarget: ProbeTarget;
   settings: ScenarioSettings;
   connectionOptions: ProbeConnectionOptions;
   /** Every connection the scenario opens; the runner closes them and keeps their transcripts. */
@@ -27,23 +32,45 @@ export interface ScenarioOutcome {
 export interface Scenario {
   id: string;
   title: string;
-  expected: string;
+  expected(subprotocol: Subprotocol): string;
   /** Recoverable scenarios must leave the socket usable: a Heartbeat afterwards still gets a CALLRESULT. */
   recoverable: boolean;
   run(context: ScenarioContext): Promise<ScenarioOutcome>;
 }
 
-// OCPP 1.6 spells it "FormationViolation" / "OccurenceConstraintViolation"; 2.0.1 renamed / fixed them.
-const FORMAT_CODES = ["FormationViolation", "FormatViolation", "RpcFrameworkError", "ProtocolError"];
-const MISSING_FIELD_CODES = [
-  "FormationViolation",
-  "FormatViolation",
-  "OccurenceConstraintViolation",
-  "OccurrenceConstraintViolation",
-  "ProtocolError",
-];
-const TYPE_CODES = ["TypeConstraintViolation"];
-const MESSAGE_TYPE_CODES = [...FORMAT_CODES, "MessageTypeNotSupported", "NotSupported"];
+/** A setup step (e.g. BootNotification) failed, so the scenario cannot judge the CSMS. */
+export class PreconditionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PreconditionError";
+  }
+}
+
+interface Expectation {
+  codes: readonly string[];
+  /** Silence is an acceptable answer (only where the spec does not require a reply). */
+  silenceAllowed: boolean;
+}
+
+/**
+ * Accepted CALLERROR codes per OCPP version. OCPP 1.6 spells them FormationViolation / OccurenceConstraintViolation;
+ * 2.0.1 uses FormatViolation / OccurrenceConstraintViolation and adds RpcFrameworkError / MessageTypeNotSupported.
+ * 1.6 defines no reply for unparseable frames or unknown message types, so silence is allowed there only.
+ */
+export const EXPECTATIONS: Record<Subprotocol, Record<"malformed" | "messageType" | "missingField" | "wrongType", Expectation>> = {
+  "ocpp1.6": {
+    malformed: { codes: ["FormationViolation", "ProtocolError"], silenceAllowed: true },
+    messageType: { codes: ["FormationViolation", "ProtocolError"], silenceAllowed: true },
+    missingField: { codes: ["FormationViolation", "OccurenceConstraintViolation", "ProtocolError"], silenceAllowed: false },
+    wrongType: { codes: ["TypeConstraintViolation"], silenceAllowed: false },
+  },
+  "ocpp2.0.1": {
+    malformed: { codes: ["RpcFrameworkError", "FormatViolation"], silenceAllowed: false },
+    messageType: { codes: ["MessageTypeNotSupported", "RpcFrameworkError"], silenceAllowed: false },
+    missingField: { codes: ["OccurrenceConstraintViolation", "FormatViolation", "ProtocolError"], silenceAllowed: false },
+    wrongType: { codes: ["TypeConstraintViolation"], silenceAllowed: false },
+  },
+};
 
 export function newId(): string {
   return randomUUID();
@@ -89,18 +116,23 @@ export function statusNotification(
   return payload;
 }
 
-async function open(context: ScenarioContext): Promise<ProbeConnection> {
-  const connection = await ProbeConnection.open(context.target, context.connectionOptions);
+async function open(context: ScenarioContext, target = context.target): Promise<ProbeConnection> {
+  const connection = await ProbeConnection.open(target, context.connectionOptions);
   context.connections.push(connection);
   return connection;
 }
 
-/** Open and BootNotification. Boot status is reported but not enforced; a rejected boot shows up in later results. */
+/** Open and BootNotification; anything but an Accepted CALLRESULT is a precondition failure. */
 export async function openBooted(context: ScenarioContext): Promise<ProbeConnection> {
   const connection = await open(context);
   const id = newId();
   connection.send(call(id, "BootNotification", bootPayload(context.target.subprotocol)));
-  await connection.response(id, context.settings.replyTimeoutMs);
+  const result = await connection.response(id, context.settings.replyTimeoutMs);
+  const status = result.type === "frame" && result.received.frame.kind === "CALLRESULT" ? (result.received.frame.payload as { status?: unknown }).status : undefined;
+  if (status !== "Accepted") {
+    const detail = status === undefined ? describeWait(result) : `status ${String(status)}`;
+    throw new PreconditionError(`BootNotification not accepted (${detail})`);
+  }
   return connection;
 }
 
@@ -126,110 +158,113 @@ function isResult(result: WaitResult): boolean {
   return result.type === "frame" && result.received.frame.kind === "CALLRESULT";
 }
 
-function oneOf(codes: readonly string[]): string {
-  return codes.join(" | ");
+function describeExpectation(expectation: Expectation): string {
+  return `CALLERROR ${expectation.codes.join(" | ")}${expectation.silenceAllowed ? ", or no reply; never a CALLRESULT" : ""}`;
 }
 
-function handshakeScenario(id: string, title: string, protocols: (target: ProbeTarget) => string[]): Scenario {
+function handshakeScenario(id: string, title: string, protocols: string[]): Scenario {
   return {
     id,
     title,
-    expected: "handshake refused (non-101, or 101 without subprotocol followed by an immediate close)",
+    expected: (subprotocol) =>
+      `control handshake with ${subprotocol} accepted; this one refused (HTTP 400/426, or 101 without subprotocol then immediate close)`,
     recoverable: false,
     async run(context) {
-      const outcome = await probeHandshake(context.target, protocols(context.target), context.settings.quietWindowMs);
+      // Positive control: without it, a wrong path, bad credentials or a dead gateway would look like a refusal.
+      const control = await probeHandshake(context.target, [context.target.subprotocol], context.settings.quietWindowMs);
+      if (control.type !== "accepted" || control.subprotocol !== context.target.subprotocol) {
+        return { pass: false, actual: `control handshake not accepted: ${describeHandshake(control)}` };
+      }
+      const outcome = await probeHandshake(context.target, protocols, context.settings.quietWindowMs);
       return { pass: handshakeRefused(outcome), actual: describeHandshake(outcome) };
     },
   };
 }
 
-/** Send one CALL-shaped frame on a booted socket and judge the reply to its unique id. */
+/** Send one frame on a booted socket and judge the reply against a per-version expectation. */
 function replyScenario(options: {
   id: string;
   title: string;
-  expected: string;
+  expectation: (subprotocol: Subprotocol) => Expectation;
   frame: (context: ScenarioContext, uniqueId: string) => string;
-  judge: (result: WaitResult) => boolean;
-  /** Malformed frames may legitimately get no reply at all. */
-  silenceAllowed?: boolean;
+  /** Malformed frames may come back under a different id (e.g. "-1" in 2.0.1), so accept any reply. */
+  anyId?: boolean;
 }): Scenario {
   return {
     id: options.id,
     title: options.title,
-    expected: options.expected,
+    expected: (subprotocol) => describeExpectation(options.expectation(subprotocol)),
     recoverable: true,
     async run(context) {
+      const expectation = options.expectation(context.target.subprotocol);
       const connection = await openBooted(context);
       const uniqueId = newId();
       connection.send(options.frame(context, uniqueId));
-      // Malformed frames may come back under a different id (e.g. "-1" in 2.0.1), so accept any reply.
-      const result = await (options.silenceAllowed
-        ? connection.anyReply(context.settings.quietWindowMs)
-        : connection.response(uniqueId, context.settings.replyTimeoutMs));
-      const pass = options.judge(result) || (options.silenceAllowed === true && result.type === "timeout");
+      const timeout = expectation.silenceAllowed ? context.settings.quietWindowMs : context.settings.replyTimeoutMs;
+      const result = await (options.anyId ? connection.anyReply(timeout) : connection.response(uniqueId, timeout));
+      const pass = isError(result, expectation.codes) || (expectation.silenceAllowed && result.type === "timeout");
       return { pass, actual: describeWait(result) };
     },
   };
 }
 
 export const SCENARIOS: readonly Scenario[] = [
-  handshakeScenario("handshake-missing-subprotocol", "No Sec-WebSocket-Protocol offered", () => []),
-  handshakeScenario("handshake-wrong-subprotocol", "Only an unsupported subprotocol offered", () => ["ocpp0.1-bogus"]),
+  handshakeScenario("handshake-missing-subprotocol", "No Sec-WebSocket-Protocol offered", []),
+  handshakeScenario("handshake-wrong-subprotocol", "Only an unsupported subprotocol offered", ["ocpp0.1-bogus"]),
   {
     id: "call-before-boot",
     title: "Heartbeat before any BootNotification on a new connection",
-    expected: "CALLERROR (SecurityError in 2.0.1) or connection closed, not a CALLRESULT",
+    // 2.0.1 B02/B03 mandate SecurityError. 1.6 leaves it open; refusing the call is this suite's policy.
+    expected: (subprotocol) =>
+      subprotocol === "ocpp2.0.1" ? "CALLERROR SecurityError or connection closed" : "any CALLERROR or connection closed (policy; 1.6 does not define it)",
     recoverable: false,
     async run(context) {
-      const connection = await open(context);
+      const connection = await open(context, context.unbootedTarget);
       const id = newId();
       connection.send(call(id, "Heartbeat", {}));
       const result = await connection.response(id, context.settings.replyTimeoutMs);
-      return { pass: isAnyError(result) || result.type === "closed", actual: describeWait(result) };
+      const refused = context.target.subprotocol === "ocpp2.0.1" ? isError(result, ["SecurityError"]) : isAnyError(result);
+      return { pass: refused || result.type === "closed", actual: describeWait(result) };
     },
   },
   replyScenario({
     id: "malformed-json",
     title: "Frame that is not valid JSON",
-    expected: `CALLERROR ${oneOf(FORMAT_CODES)}, or no reply; never a CALLRESULT`,
+    expectation: (subprotocol) => EXPECTATIONS[subprotocol].malformed,
     frame: (_context, uniqueId) => `[2,"${uniqueId}","Heartbeat",{`,
-    judge: (result) => isError(result, FORMAT_CODES),
-    silenceAllowed: true,
+    anyId: true,
   }),
   replyScenario({
     id: "wrong-message-type-id",
     title: "Message type id 7",
-    expected: `CALLERROR ${oneOf(MESSAGE_TYPE_CODES)}, or no reply; never a CALLRESULT`,
+    expectation: (subprotocol) => EXPECTATIONS[subprotocol].messageType,
     frame: (_context, uniqueId) => JSON.stringify([7, uniqueId, "Heartbeat", {}]),
-    judge: (result) => isError(result, MESSAGE_TYPE_CODES),
-    silenceAllowed: true,
+    anyId: true,
   }),
   replyScenario({
     id: "unknown-action",
     title: "CALL with an action the protocol does not define",
-    expected: "CALLERROR NotImplemented",
+    expectation: () => ({ codes: ["NotImplemented"], silenceAllowed: false }),
     frame: (_context, uniqueId) => call(uniqueId, "ProbeUnknownAction", {}),
-    judge: (result) => isError(result, ["NotImplemented"]),
   }),
   replyScenario({
     id: "missing-required-field",
     title: "StatusNotification without its status field",
-    expected: `CALLERROR ${oneOf(MISSING_FIELD_CODES)}`,
+    expectation: (subprotocol) => EXPECTATIONS[subprotocol].missingField,
     frame: (context, uniqueId) => call(uniqueId, "StatusNotification", statusNotification(context.target.subprotocol, { omit: "status" })),
-    judge: (result) => isError(result, MISSING_FIELD_CODES),
   }),
   replyScenario({
     id: "wrong-field-type",
     title: "StatusNotification with a string where an integer is required",
-    expected: `CALLERROR ${oneOf(TYPE_CODES)}`,
+    expectation: (subprotocol) => EXPECTATIONS[subprotocol].wrongType,
     frame: (context, uniqueId) =>
       call(uniqueId, "StatusNotification", statusNotification(context.target.subprotocol, { wrongType: "connector" })),
-    judge: (result) => isError(result, TYPE_CODES),
   }),
   {
     id: "duplicate-message-id",
     title: "Second CALL reusing the unique id of an answered CALL",
-    expected: "the duplicate gets a CALLRESULT or a CALLERROR (no hang)",
+    // The spec forbids reuse but does not say how the CSMS must react; what matters is that it answers (no hang).
+    expected: () => "the duplicate gets a CALLRESULT or a CALLERROR (no hang)",
     recoverable: true,
     async run(context) {
       const connection = await openBooted(context);
@@ -248,7 +283,7 @@ export const SCENARIOS: readonly Scenario[] = [
   {
     id: "callresult-unknown-id",
     title: "CALLRESULT for a unique id the CSMS never sent",
-    expected: "ignored: no reply",
+    expected: () => "ignored: no reply",
     recoverable: true,
     async run(context) {
       const connection = await openBooted(context);
@@ -260,7 +295,7 @@ export const SCENARIOS: readonly Scenario[] = [
   {
     id: "oversized-frame",
     title: "DataTransfer frame far larger than any real message",
-    expected: "rejected: connection closed (1009 preferred) or CALLERROR; never a CALLRESULT",
+    expected: () => "rejected: connection closed (1009 preferred) or CALLERROR; never a CALLRESULT",
     recoverable: false,
     async run(context) {
       const connection = await openBooted(context);

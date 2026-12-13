@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { ProbeConnection } from "./connection.js";
+import { containsCloseFrame, handshakeRefused, probeHandshake } from "./handshake.js";
 import { SCENARIOS, scenarioIds } from "./scenarios.js";
 import {
   KnownGapsError,
@@ -15,7 +16,7 @@ import {
   type HealthResult,
   type SuiteReport,
 } from "./suite.js";
-import { resolveTarget } from "./target.js";
+import { resolveTarget, type Subprotocol } from "./target.js";
 
 describe("known gaps", () => {
   const ids = scenarioIds();
@@ -84,27 +85,77 @@ describe("verdicts and exit codes", () => {
   });
 });
 
+describe("handshake refusal rules", () => {
+  it("counts only protocol-level refusals", () => {
+    expect(handshakeRefused({ type: "rejected", status: 400 })).toBe(true);
+    expect(handshakeRefused({ type: "rejected", status: 426 })).toBe(true);
+    expect(handshakeRefused({ type: "closed-after-upgrade" })).toBe(true);
+    for (const status of [401, 403, 404, 500, 502]) {
+      expect(handshakeRefused({ type: "rejected", status })).toBe(false);
+    }
+    expect(handshakeRefused({ type: "error", message: "ECONNREFUSED" })).toBe(false);
+    expect(handshakeRefused({ type: "accepted" })).toBe(false);
+    expect(handshakeRefused({ type: "closed-after-upgrade", subprotocol: "ocpp1.6" })).toBe(false);
+  });
+
+  it("finds a close frame after other frames and ignores incomplete headers", () => {
+    const text = Buffer.from([0x81, 0x02, 0x68, 0x69]);
+    const close = Buffer.from([0x88, 0x02, 0x03, 0xea]);
+    const extended = Buffer.concat([Buffer.from([0x82, 126, 0x01, 0x00]), Buffer.alloc(256)]);
+    expect(containsCloseFrame(close)).toBe(true);
+    expect(containsCloseFrame(Buffer.concat([text, close]))).toBe(true);
+    expect(containsCloseFrame(Buffer.concat([extended, close]))).toBe(true);
+    expect(containsCloseFrame(text)).toBe(false);
+    expect(containsCloseFrame(Buffer.from([0x82, 126, 0x01]))).toBe(false);
+    expect(containsCloseFrame(Buffer.alloc(0))).toBe(false);
+  });
+});
+
+interface FakeOptions {
+  mode: "strict" | "lax";
+  subprotocol?: Subprotocol;
+  bootStatus?: string;
+  /** Answer every upgrade with this HTTP status (simulates auth/routing failures). */
+  upgradeStatus?: number;
+}
+
 /**
- * In-process CSMS with switchable strictness, so the scenarios are exercised end-to-end over a real socket.
- * `strict` behaves the way the suite expects; `lax` answers everything with an empty CALLRESULT.
+ * In-process CSMS so the scenarios are exercised end-to-end over a real socket.
+ * `strict` behaves the way the suite expects for its subprotocol: it refuses a missing subprotocol the OCPP-J way
+ * (101 without Sec-WebSocket-Protocol, then immediate close) and a wrong one with HTTP 400.
+ * `lax` accepts any handshake and answers every CALL with a CALLRESULT.
  */
-async function fakeCsms(mode: "strict" | "lax"): Promise<{ url: string; close: () => Promise<void> }> {
+async function fakeCsms(options: FakeOptions): Promise<{ url: string; close: () => Promise<void> }> {
+  const subprotocol = options.subprotocol ?? "ocpp1.6";
   const server: Server = createServer((request, response) => {
     response.writeHead(request.url === "/health" ? 200 : 404, { "content-type": "application/json" });
     response.end('{"status":"ok"}');
   });
   const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: mode === "strict" ? 64 * 1024 : 100 * 1024 * 1024,
-    handleProtocols: (protocols) => (protocols.has("ocpp1.6") ? "ocpp1.6" : false),
+    maxPayload: options.mode === "strict" ? 64 * 1024 : 100 * 1024 * 1024,
+    handleProtocols: (protocols) => (protocols.has(subprotocol) ? subprotocol : false),
   });
   server.on("upgrade", (request, socket, head) => {
-    const offered = String(request.headers["sec-websocket-protocol"] ?? "");
-    if (mode === "strict" && !offered.split(",").map((value) => value.trim()).includes("ocpp1.6")) {
+    if (options.upgradeStatus) {
+      socket.end(`HTTP/1.1 ${options.upgradeStatus} Nope\r\nConnection: close\r\n\r\n`);
+      return;
+    }
+    const offered = String(request.headers["sec-websocket-protocol"] ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    if (options.mode === "strict" && offered.length > 0 && !offered.includes(subprotocol)) {
       socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       return;
     }
-    wss.handleUpgrade(request, socket, head, (ws) => handle(ws, mode));
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      if (options.mode === "strict" && ws.protocol === "") {
+        ws.close(1002, "subprotocol required");
+        return;
+      }
+      handle(ws, options.mode, subprotocol, options.bootStatus ?? "Accepted");
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -120,7 +171,8 @@ async function fakeCsms(mode: "strict" | "lax"): Promise<{ url: string; close: (
   };
 }
 
-function handle(ws: WebSocket, mode: "strict" | "lax"): void {
+function handle(ws: WebSocket, mode: "strict" | "lax", subprotocol: Subprotocol, bootStatus: string): void {
+  const v16 = subprotocol === "ocpp1.6";
   let booted = false;
   const error = (id: string, code: string) => ws.send(JSON.stringify([4, id, code, "", {}]));
   // An oversized frame makes ws close with 1009 and emit an error; that is the behaviour under test.
@@ -131,11 +183,16 @@ function handle(ws: WebSocket, mode: "strict" | "lax"): void {
       frame = JSON.parse(String(data)) as unknown[];
     } catch {
       if (mode === "strict") {
-        error("-1", "FormationViolation");
+        error("-1", v16 ? "FormationViolation" : "RpcFrameworkError");
       }
       return;
     }
     const [type, id, action, payload] = frame as [number, string, string, Record<string, unknown>];
+    if (action === "BootNotification") {
+      ws.send(JSON.stringify([3, id, { status: bootStatus, currentTime: new Date().toISOString(), interval: 60 }]));
+      booted = bootStatus === "Accepted";
+      return;
+    }
     if (mode === "lax") {
       if (type !== 3) {
         ws.send(JSON.stringify([3, id, {}]));
@@ -146,12 +203,7 @@ function handle(ws: WebSocket, mode: "strict" | "lax"): void {
       return;
     }
     if (type !== 2) {
-      error(id, "MessageTypeNotSupported");
-      return;
-    }
-    if (action === "BootNotification") {
-      booted = true;
-      ws.send(JSON.stringify([3, id, { status: "Accepted", currentTime: new Date().toISOString(), interval: 60 }]));
+      error(id, v16 ? "FormationViolation" : "MessageTypeNotSupported");
       return;
     }
     if (!booted) {
@@ -161,9 +213,11 @@ function handle(ws: WebSocket, mode: "strict" | "lax"): void {
     if (action === "Heartbeat") {
       ws.send(JSON.stringify([3, id, { currentTime: new Date().toISOString() }]));
     } else if (action === "StatusNotification") {
-      if (payload.status === undefined) {
-        error(id, "OccurenceConstraintViolation");
-      } else if (typeof payload.connectorId !== "number") {
+      const status = v16 ? payload.status : payload.connectorStatus;
+      const id16 = v16 ? payload.connectorId : payload.evseId;
+      if (status === undefined) {
+        error(id, v16 ? "OccurenceConstraintViolation" : "OccurrenceConstraintViolation");
+      } else if (typeof id16 !== "number") {
         error(id, "TypeConstraintViolation");
       } else {
         ws.send(JSON.stringify([3, id, {}]));
@@ -184,24 +238,26 @@ describe("suite against a fake CSMS", () => {
   const settings = { replyTimeoutMs: 1_000, quietWindowMs: 200, oversizedBytes: 256 * 1024 };
   const healthy = async (url: string): Promise<HealthResult> => ({ url, ok: true, detail: "HTTP 200" });
 
-  it("passes every scenario against a strict CSMS", async () => {
-    const csms = await fakeCsms("strict");
+  it.each(["ocpp1.6", "ocpp2.0.1"] as const)("passes every scenario against a strict %s CSMS", async (subprotocol) => {
+    const csms = await fakeCsms({ mode: "strict", subprotocol });
     close = csms.close;
-    const target = resolveTarget(csms.url, "CP001", "ocpp1.6", {});
+    const target = resolveTarget(csms.url, "CP001", subprotocol, {});
     const report = await runSuite({ target, settings, healthUrl: csms.url.replace("ws:", "http:").replace("/ocpp", "/health"), gaps: [] });
     expect(report.results.map((result) => [result.id, result.verdict, result.actual])).toEqual(
       SCENARIOS.map((scenario) => [scenario.id, "PASS", expect.any(String)]),
     );
     expect(report.healthAfter.ok).toBe(true);
     expect(exitCodeFor(report)).toBe(0);
-    const unknown = report.results.find((result) => result.id === "unknown-action");
-    expect(unknown?.actual).toContain("CALLERROR NotImplemented");
-    expect(unknown?.actual).toContain("Heartbeat afterwards: answered");
-    expect(unknown?.transcript.some((line) => line.includes(" >> ") && line.includes("ProbeUnknownAction"))).toBe(true);
+    const results = Object.fromEntries(report.results.map((result) => [result.id, result]));
+    expect(results["handshake-missing-subprotocol"]?.actual).toBe("101 (subprotocol none) then closed by CSMS");
+    expect(results["handshake-wrong-subprotocol"]?.actual).toBe("upgrade answered with HTTP 400");
+    expect(results["unknown-action"]?.actual).toContain("CALLERROR NotImplemented");
+    expect(results["unknown-action"]?.actual).toContain("Heartbeat afterwards: answered");
+    expect(results["unknown-action"]?.transcript.some((line) => line.includes(" >> ") && line.includes("ProbeUnknownAction"))).toBe(true);
   }, 20_000);
 
   it("reports mismatches against a lax CSMS and honours known gaps", async () => {
-    const csms = await fakeCsms("lax");
+    const csms = await fakeCsms({ mode: "lax" });
     close = csms.close;
     const target = resolveTarget(csms.url, "CP001", "ocpp1.6", {});
     const report = await runSuite({
@@ -224,6 +280,33 @@ describe("suite against a fake CSMS", () => {
     expect(exitCodeFor(report)).toBe(1);
   }, 20_000);
 
+  it("does not mistake auth or routing failures for a subprotocol refusal", async () => {
+    const csms = await fakeCsms({ mode: "strict", upgradeStatus: 401 });
+    close = csms.close;
+    const target = resolveTarget(csms.url, "CP001", "ocpp1.6", {});
+    expect(handshakeRefused(await probeHandshake(target, [], 200))).toBe(false);
+    const handshakes = SCENARIOS.filter((scenario) => scenario.id.startsWith("handshake-"));
+    const report = await runSuite({ target, settings, healthUrl: "unused", health: healthy, gaps: [], scenarios: handshakes });
+    expect(report.results.map((result) => result.verdict)).toEqual(["FAIL", "FAIL"]);
+    expect(report.results[0]?.actual).toBe("control handshake not accepted: upgrade answered with HTTP 401");
+  });
+
+  it("reports a rejected BootNotification as a precondition failure", async () => {
+    const csms = await fakeCsms({ mode: "strict", bootStatus: "Rejected" });
+    close = csms.close;
+    const target = resolveTarget(csms.url, "CP001", "ocpp1.6", {});
+    const scenarios = SCENARIOS.filter((scenario) => scenario.id === "unknown-action");
+    const report = await runSuite({ target, settings, healthUrl: "unused", health: healthy, gaps: [], scenarios });
+    expect(report.results[0]).toMatchObject({ verdict: "FAIL", actual: "precondition failed: BootNotification not accepted (status Rejected)" });
+  });
+
+  it("redacts the health URL query string in the report", async () => {
+    const target = resolveTarget("ws://127.0.0.1:1/ocpp", "CP001", "ocpp1.6", {});
+    const report = await runSuite({ target, settings, healthUrl: "http://127.0.0.1:1/health?token=abc", health: healthy, gaps: [], scenarios: [] });
+    expect(report.healthBefore.url).toBe("http://127.0.0.1:1/health?<redacted>");
+    expect(JSON.stringify(report)).not.toContain("abc");
+  });
+
   it("skips scenarios and exits 2 when the CSMS is unhealthy before the run", async () => {
     const target = resolveTarget("ws://127.0.0.1:1/ocpp", "CP001", "ocpp1.6", {});
     const report = await runSuite({
@@ -238,7 +321,7 @@ describe("suite against a fake CSMS", () => {
   });
 
   it("records sent and received frames with timestamps on a raw connection", async () => {
-    const csms = await fakeCsms("strict");
+    const csms = await fakeCsms({ mode: "strict" });
     close = csms.close;
     const connection = await ProbeConnection.open(resolveTarget(csms.url, "CP001", "ocpp1.6", {}));
     connection.send('[2,"b1","BootNotification",{}]');

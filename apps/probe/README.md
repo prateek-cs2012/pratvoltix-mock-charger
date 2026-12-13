@@ -43,29 +43,39 @@ Every sent frame, received frame and connection event is printed with an ISO tim
 
 ```bash
 pnpm probe -- list
-pnpm probe -- suite --url ws://localhost:8080/ocpp --charger-id CP001 \
+pnpm probe -- suite --url ws://localhost:8080/ocpp --charger-id PROBE01 --unbooted-charger-id PROBE02 \
   --known-gaps apps/probe/known-gaps/lab-api.json --report /tmp/probe-report.json
 ```
 
-| Scenario | Expected CSMS behaviour |
+The suite sends bad frames and a 2 MiB frame. Two safeguards follow from that:
+
+- It only targets `localhost`, `127.x` or `::1` unless you pass `--allow-remote`.
+- Use dedicated charger ids, never one a real or mock charger is using. A CSMS may drop the existing session for that id.
+
+`--unbooted-charger-id` gives `call-before-boot` an id that has never booted. Use it when the CSMS tracks boot state per charger rather than per connection.
+
+| Scenario | Expected CSMS behaviour (`ocpp1.6` / `ocpp2.0.1`) |
 | --- | --- |
-| `handshake-missing-subprotocol` | Handshake refused: a non-101 response, or a 101 without `Sec-WebSocket-Protocol` followed by an immediate close. |
-| `handshake-wrong-subprotocol` | Same as above, when only `ocpp0.1-bogus` is offered. |
-| `call-before-boot` | A Heartbeat before BootNotification gets a CALLERROR or a close, not a CALLRESULT. |
-| `malformed-json` | CALLERROR `FormationViolation` / `FormatViolation` / `RpcFrameworkError` / `ProtocolError`, or no reply. |
-| `wrong-message-type-id` | Same as malformed JSON, plus `MessageTypeNotSupported` / `NotSupported`. |
+| `handshake-missing-subprotocol` | A control handshake with the right subprotocol must succeed first. Then the handshake without a subprotocol must be refused: HTTP 400/426, or 101 without `Sec-WebSocket-Protocol` followed by an immediate close. 401/403/404/5xx and network errors are not refusals. |
+| `handshake-wrong-subprotocol` | Same, offering only `ocpp0.1-bogus`. |
+| `call-before-boot` | 1.6: any CALLERROR or a close. 1.6 does not define this, so it is the suite's policy. 2.0.1: CALLERROR `SecurityError` or a close. |
+| `malformed-json` | 1.6: `FormationViolation` / `ProtocolError`, or no reply. 2.0.1: `RpcFrameworkError` / `FormatViolation`. |
+| `wrong-message-type-id` | 1.6: `FormationViolation` / `ProtocolError`, or no reply. 2.0.1: `MessageTypeNotSupported` / `RpcFrameworkError`. |
 | `unknown-action` | CALLERROR `NotImplemented`. |
-| `missing-required-field` | CALLERROR `FormationViolation` / `FormatViolation` / `OccurenceConstraintViolation` / `OccurrenceConstraintViolation` / `ProtocolError`. |
+| `missing-required-field` | 1.6: `FormationViolation` / `OccurenceConstraintViolation` (the spec's spelling) / `ProtocolError`. 2.0.1: `OccurrenceConstraintViolation` / `FormatViolation` / `ProtocolError`. |
 | `wrong-field-type` | CALLERROR `TypeConstraintViolation`. |
-| `duplicate-message-id` | A reused unique id still gets a CALLRESULT or a CALLERROR (the CSMS does not hang). |
+| `duplicate-message-id` | A reused unique id still gets a CALLRESULT or a CALLERROR. The spec forbids reuse but does not define the reaction, so this checks only that the CSMS does not hang. |
 | `callresult-unknown-id` | Ignored: no reply. |
 | `oversized-frame` | A 2 MiB DataTransfer (`--oversized-bytes`) is rejected with a close (1009 preferred) or a CALLERROR. |
+
+Scenarios that need a booted socket send BootNotification first. If it is not answered `Accepted`, the scenario fails as `precondition failed`, so the failure is not blamed on the CSMS's handling of the bad frame.
 
 How the suite checks results:
 
 - Each scenario prints its expected and actual results. `--verbose` adds the timestamped frame transcript. `--report` writes everything as JSON.
 - After every recoverable scenario (malformed JSON through CALLRESULT-for-unknown-id), a Heartbeat on the same socket must still get a CALLRESULT. Otherwise the scenario fails.
 - The CSMS health endpoint (`--health-url`, default `http(s)://<csms-host>/health`) is checked before and after the run. A JSON body with a `status` field must read `ok` / `UP` / `healthy` / `pass`.
+- URLs are printed with userinfo removed and the query string shown as `?<redacted>`.
 - `--only a,b` runs a subset. `--reply-timeout-ms` (default 5000) and `--quiet-window-ms` (default 2000) tune the waits.
 
 ### Known gaps

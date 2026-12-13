@@ -7,7 +7,7 @@ import { ProbeConnection, type TranscriptEntry } from "./connection.js";
 import { formatFrameLine, parseFrameScript } from "./frames.js";
 import { SCENARIOS, scenarioIds } from "./scenarios.js";
 import { KnownGapsError, exitCodeFor, formatResult, formatSummary, parseKnownGaps, runSuite, type KnownGap } from "./suite.js";
-import { TargetError, defaultHealthUrl, describeTarget, resolveTarget } from "./target.js";
+import { SUBPROTOCOLS, TargetError, defaultHealthUrl, describeTarget, isLoopback, resolveTarget } from "./target.js";
 
 function printEntry(entry: TranscriptEntry): void {
   process.stdout.write(`${formatFrameLine(entry.at, entry.direction, entry.text)}\n`);
@@ -48,6 +48,12 @@ async function send(args: SendArgs): Promise<number> {
 
 async function suite(args: SuiteArgs): Promise<number> {
   const target = resolveTarget(args.url, args.chargerId, args.subprotocol, process.env);
+  if (!args.allowRemote && !isLoopback(target.url)) {
+    throw new UsageError("suite only targets a local stack (localhost / 127.x / ::1); pass --allow-remote to override");
+  }
+  const unbootedTarget = args.unbootedChargerId
+    ? resolveTarget(args.url, args.unbootedChargerId, args.subprotocol, process.env)
+    : target;
   let gaps: KnownGap[] = [];
   if (args.knownGaps) {
     gaps = parseKnownGaps(await readFile(args.knownGaps, "utf8"), scenarioIds());
@@ -65,6 +71,7 @@ async function suite(args: SuiteArgs): Promise<number> {
   process.stdout.write(`known gaps: ${args.knownGaps ? `${gaps.length} from ${args.knownGaps}` : "none"}\n\n`);
   const report = await runSuite({
     target,
+    unbootedTarget,
     settings: {
       replyTimeoutMs: args.replyTimeoutMs,
       quietWindowMs: args.quietWindowMs,
@@ -98,7 +105,10 @@ async function main(): Promise<number> {
       return 0;
     case "list":
       for (const scenario of SCENARIOS) {
-        process.stdout.write(`${scenario.id}\n  ${scenario.title}\n  expected: ${scenario.expected}\n`);
+        process.stdout.write(`${scenario.id}\n  ${scenario.title}\n`);
+        for (const subprotocol of SUBPROTOCOLS) {
+          process.stdout.write(`  expected (${subprotocol}): ${scenario.expected(subprotocol)}\n`);
+        }
       }
       return 0;
     case "send":

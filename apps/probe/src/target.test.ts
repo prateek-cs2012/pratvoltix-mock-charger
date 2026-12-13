@@ -6,7 +6,9 @@ import {
   TargetError,
   defaultHealthUrl,
   describeTarget,
+  isLoopback,
   readBasicAuth,
+  redactUrl,
   resolveTarget,
   stationUrl,
 } from "./target.js";
@@ -71,6 +73,23 @@ describe("Basic auth", () => {
   });
 });
 
+describe("redactUrl and isLoopback", () => {
+  it("masks query strings and drops userinfo", () => {
+    expect(redactUrl("wss://h/ocpp/CP001?token=abc#x")).toBe("wss://h/ocpp/CP001?<redacted>");
+    expect(redactUrl("http://u:p@h/health")).toBe("http://h/health");
+    expect(describeTarget(resolveTarget("ws://h/ocpp?key=abc", "CP001", "ocpp1.6", {}))).not.toContain("abc");
+  });
+
+  it("recognises loopback hosts only", () => {
+    for (const url of ["ws://localhost:8080/ocpp", "ws://127.0.0.1/ocpp", "ws://127.1.2.3/ocpp", "ws://[::1]:8080/ocpp"]) {
+      expect(isLoopback(url)).toBe(true);
+    }
+    for (const url of ["ws://csms.example/ocpp", "ws://10.0.0.5/ocpp", "ws://host.docker.internal/ocpp"]) {
+      expect(isLoopback(url)).toBe(false);
+    }
+  });
+});
+
 describe("defaultHealthUrl", () => {
   it("maps ws/wss to http/https /health on the same host", () => {
     expect(defaultHealthUrl(resolveTarget("ws://localhost:8080/ocpp", "CP001", "ocpp1.6", {}))).toBe("http://localhost:8080/health");
@@ -115,8 +134,13 @@ describe("parseArgs", () => {
         "--verbose",
         "--oversized-bytes",
         "1024",
+        "--unbooted-charger-id",
+        "CP-FRESH",
+        "--allow-remote",
       ]),
     ).toMatchObject({
+      unbootedChargerId: "CP-FRESH",
+      allowRemote: true,
       command: "suite",
       knownGaps: "gaps.json",
       only: ["unknown-action", "malformed-json"],
@@ -132,6 +156,8 @@ describe("parseArgs", () => {
     [["send", "--url", "ws://h", "--charger-id", "CP001", "--subprotocol", "ocpp1.5"]],
     [["send", "--url", "ws://h", "--charger-id", "CP001", "--password", "x"]],
     [["send", "--url", "ws://h", "--charger-id", "CP001", "--delay-ms", "-1"]],
+    [["suite", "--url", "ws://h", "--charger-id", "CP001", "--only", " , "]],
+    [["suite", "--url", "ws://h", "--charger-id", "CP001", "--oversized-bytes", "0"]],
     [["send", "--url", "ws://h", "--charger-id"]],
     [["suite", "positional"]],
     [["bogus"]],

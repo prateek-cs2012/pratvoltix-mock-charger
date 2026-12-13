@@ -5,8 +5,12 @@ export const USAGE = `Usage:
               [--file <path>|-] [--delay-ms <n>] [--linger-ms <n>]
   probe suite --url <ws-url> --charger-id <id> [--subprotocol ocpp1.6|ocpp2.0.1]
               [--health-url <url>] [--known-gaps <file>] [--only <id,id>] [--report <file>]
-              [--reply-timeout-ms <n>] [--quiet-window-ms <n>] [--oversized-bytes <n>] [--verbose]
+              [--reply-timeout-ms <n>] [--quiet-window-ms <n>] [--oversized-bytes <n>]
+              [--unbooted-charger-id <id>] [--allow-remote] [--verbose]
   probe list
+
+suite only targets localhost / 127.x / ::1 unless --allow-remote is given: it floods the charger id with
+bad frames and a 2 MiB frame. Use a dedicated charger id, never one a real or mock charger is using.
 
 --url defaults to $PROBE_CSMS_URL. The charger id is appended as the last path segment unless the URL
 contains {chargerId}. Basic auth: set PROBE_BASIC_AUTH_PASSWORD (and optionally PROBE_BASIC_AUTH_USER,
@@ -45,7 +49,9 @@ export interface SuiteArgs extends Common {
   replyTimeoutMs: number;
   quietWindowMs: number;
   oversizedBytes: number;
+  unbootedChargerId?: string;
   verbose: boolean;
+  allowRemote: boolean;
 }
 
 export type ProbeArgs = SendArgs | SuiteArgs | { command: "list" } | { command: "help" };
@@ -63,9 +69,10 @@ const VALUE_OPTIONS: Record<"send" | "suite", readonly string[]> = {
     "reply-timeout-ms",
     "quiet-window-ms",
     "oversized-bytes",
+    "unbooted-charger-id",
   ],
 };
-const FLAG_OPTIONS: Record<"send" | "suite", readonly string[]> = { send: [], suite: ["verbose"] };
+const FLAG_OPTIONS: Record<"send" | "suite", readonly string[]> = { send: [], suite: ["verbose", "allow-remote"] };
 
 function readOptions(command: "send" | "suite", argv: string[]): { values: Map<string, string>; flags: Set<string> } {
   const values = new Map<string, string>();
@@ -156,11 +163,16 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = {}): ProbeArg
     quietWindowMs: nonNegativeInt(values, "quiet-window-ms", 2_000),
     oversizedBytes: nonNegativeInt(values, "oversized-bytes", 2 * 1024 * 1024),
     verbose: flags.has("verbose"),
+    allowRemote: flags.has("allow-remote"),
   };
+  if (args.oversizedBytes === 0) {
+    throw new UsageError("--oversized-bytes must be greater than 0");
+  }
   for (const [name, key] of [
     ["health-url", "healthUrl"],
     ["known-gaps", "knownGaps"],
     ["report", "report"],
+    ["unbooted-charger-id", "unbootedChargerId"],
   ] as const) {
     const value = values.get(name);
     if (value !== undefined) {
@@ -173,6 +185,9 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = {}): ProbeArg
       .split(",")
       .map((id) => id.trim())
       .filter((id) => id.length > 0);
+    if (args.only.length === 0) {
+      throw new UsageError("--only needs at least one scenario id");
+    }
   }
   return args;
 }

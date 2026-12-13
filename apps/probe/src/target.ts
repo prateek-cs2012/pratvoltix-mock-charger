@@ -98,10 +98,34 @@ export function resolveTarget(
   return target;
 }
 
+/** URL safe to print: userinfo dropped, query string and fragment masked (they may carry tokens). */
+export function redactUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "<invalid url>";
+  }
+  url.username = "";
+  url.password = "";
+  const masked = url.search !== "" ? "?<redacted>" : "";
+  url.search = "";
+  url.hash = "";
+  return `${url.toString()}${masked}`;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/** The suite floods a charger id with bad frames; by default it only targets this machine. */
+export function isLoopback(raw: string): boolean {
+  const host = new URL(raw).hostname.toLowerCase();
+  return LOOPBACK_HOSTS.has(host) || host.startsWith("127.") || host.endsWith(".localhost");
+}
+
 /** Safe one-line description for logs. Mentions whether auth is on, never what it is. */
 export function describeTarget(target: ProbeTarget): string {
   const auth = target.authorization ? `basic (from ${ENV_BASIC_PASSWORD})` : "none";
-  return `url=${target.url} charger=${target.chargerId} subprotocol=${target.subprotocol} auth=${auth}`;
+  return `url=${redactUrl(target.url)} charger=${target.chargerId} subprotocol=${target.subprotocol} auth=${auth}`;
 }
 
 /** Default health URL: same host as the CSMS, `/health`, http(s) instead of ws(s). */

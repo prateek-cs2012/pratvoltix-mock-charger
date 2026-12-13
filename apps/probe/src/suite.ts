@@ -1,7 +1,7 @@
 import { describeWait, transcriptText, type TranscriptEntry } from "./connection.js";
 import { formatFrameLine } from "./frames.js";
-import { SCENARIOS, heartbeatAnswered, type Scenario, type ScenarioContext, type ScenarioSettings } from "./scenarios.js";
-import { describeTarget, type ProbeTarget } from "./target.js";
+import { PreconditionError, SCENARIOS, heartbeatAnswered, type Scenario, type ScenarioContext, type ScenarioSettings } from "./scenarios.js";
+import { describeTarget, redactUrl, type ProbeTarget } from "./target.js";
 
 export interface KnownGap {
   scenario: string;
@@ -123,6 +123,8 @@ export async function checkHealth(url: string, timeoutMs = 5_000): Promise<Healt
 
 export interface SuiteOptions {
   target: ProbeTarget;
+  /** Charger id used by call-before-boot; defaults to `target`. */
+  unbootedTarget?: ProbeTarget;
   settings: ScenarioSettings;
   healthUrl: string;
   gaps: KnownGap[];
@@ -135,6 +137,7 @@ export interface SuiteOptions {
 async function runScenario(scenario: Scenario, options: SuiteOptions): Promise<ScenarioResult> {
   const context: ScenarioContext = {
     target: options.target,
+    unbootedTarget: options.unbootedTarget ?? options.target,
     settings: options.settings,
     connectionOptions: {},
     connections: [],
@@ -156,7 +159,8 @@ async function runScenario(scenario: Scenario, options: SuiteOptions): Promise<S
     }
   } catch (error) {
     pass = false;
-    actual = `error: ${error instanceof Error ? error.message : String(error)}`;
+    const message = error instanceof Error ? error.message : String(error);
+    actual = error instanceof PreconditionError ? `precondition failed: ${message}` : `error: ${message}`;
   }
 
   const entries: TranscriptEntry[] = [];
@@ -168,7 +172,7 @@ async function runScenario(scenario: Scenario, options: SuiteOptions): Promise<S
   const result: ScenarioResult = {
     id: scenario.id,
     title: scenario.title,
-    expected: scenario.expected,
+    expected: scenario.expected(options.target.subprotocol),
     actual,
     verdict: verdictFor(pass, gap),
     durationMs: Date.now() - started,
@@ -181,7 +185,9 @@ async function runScenario(scenario: Scenario, options: SuiteOptions): Promise<S
 }
 
 export async function runSuite(options: SuiteOptions): Promise<SuiteReport> {
-  const health = options.health ?? ((url: string) => checkHealth(url));
+  const check = options.health ?? ((url: string) => checkHealth(url));
+  // The health URL may carry a token in its query string; only the redacted form is reported.
+  const health = async (url: string): Promise<HealthResult> => ({ ...(await check(url)), url: redactUrl(url) });
   const startedAt = new Date().toISOString();
   const healthBefore = await health(options.healthUrl);
   const results: ScenarioResult[] = [];

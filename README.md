@@ -8,6 +8,7 @@ TypeScript monorepo for exercising OCPP 1.6 charge points. The Angular app is a 
 - `apps/api` — headless CSMS, catalog, run, and report API
 - `apps/cli` — headless client for listing and running the catalog
 - `apps/mock-charger` — charge point that connects to the CSMS and answers the catalog
+- `apps/probe` — raw OCPP-J probe (`pnpm probe -- send|suite|list`) and negative-scenario suite; see [apps/probe/README.md](apps/probe/README.md)
 - `packages/ocpp` — OCPP framing, actions, and connections
 - `packages/test-runner` — execution engine for an already resolved plan
 - `packages/test-cases` — cases, scenarios, suites, validation, and selection

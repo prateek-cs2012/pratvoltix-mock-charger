@@ -1,0 +1,25 @@
+{
+  "target": "Lab API embedded CSMS (apps/api, /ocpp/{chargerId}, ocpp1.6). Measured 2026-12-13 by MOCK-2.",
+  "gaps": [
+    {
+      "scenario": "call-before-boot",
+      "reason": "apps/api/src/ocpp/charge-point-handler.ts answers every CALL without tracking BootNotification state."
+    },
+    {
+      "scenario": "unknown-action",
+      "reason": "handleChargePointCall falls through to `default: return {}`, so unknown actions get an empty CALLRESULT instead of CALLERROR NotImplemented."
+    },
+    {
+      "scenario": "missing-required-field",
+      "reason": "The lab CSMS does not validate inbound payloads against the OCPP 1.6 schemas."
+    },
+    {
+      "scenario": "wrong-field-type",
+      "reason": "The lab CSMS does not validate inbound payloads against the OCPP 1.6 schemas."
+    },
+    {
+      "scenario": "oversized-frame",
+      "reason": "apps/api/src/ocpp/server.ts creates the WebSocketServer without maxPayload, so ws's 100 MiB default applies and a 2 MiB frame is accepted."
+    }
+  ]
+}

@@ -12,6 +12,7 @@
     "dev:web": "pnpm --filter @pratvoltix/web dev",
     "dev:mock": "pnpm --filter @pratvoltix/mock-charger... build && pnpm --filter @pratvoltix/mock-charger dev",
     "lab": "node scripts/lab.mjs",
+    "probe": "node scripts/probe.mjs",
     "ci:smoke": "pnpm lab -- ci run --station CP001 --suite smoke --output artifacts/ocpp",
     "deploy": "docker compose up --build -d"
   }

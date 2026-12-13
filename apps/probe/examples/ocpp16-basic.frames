@@ -1,0 +1,9 @@
+# One OCPP-J frame per line, sent verbatim. Blank lines and lines starting with # are skipped.
+# pnpm probe -- send --url ws://localhost:8080/ocpp --charger-id CP001 --file apps/probe/examples/ocpp16-basic.frames
+[2,"boot-1","BootNotification",{"chargePointVendor":"Pratvoltix","chargePointModel":"Probe"}]
+[2,"hb-1","Heartbeat",{}]
+# Unknown action: a CSMS should answer CALLERROR NotImplemented.
+[2,"unk-1","ProbeUnknownAction",{}]
+# Malformed JSON: sent as-is.
+[2,"bad-1","Heartbeat",{
+[2,"hb-2","Heartbeat",{}]
